@@ -1,12 +1,13 @@
 import { atom, computed, type ReadableAtom } from 'nanostores'
 
+import { $cards, forgetOpenCards } from './cards'
 import { $clarifyRequest, $clarifyRequests } from './clarify'
 import { $deviceConsents, dropDeviceConsents } from './device-consents'
 import { isSessionGone, isSessionGoneForBackgroundPolling, markSessionGone } from './runtime-gone'
 import { scheduleSelection } from './schedule-selection'
 import { respondToServerRequest } from './server-requests'
 import { $activeSessionId } from './session'
-import { $openConnectionSessions, setConnectionCardOpen, setSessionsWaitingOnCard } from './session-card-wait'
+import { $openCardSessions, setCardOpen, setSessionsWaitingOnCard } from './session-card-wait'
 import { ambientRequestFor } from './session-gone-latch'
 import { requestForOwnedSession } from './session-states'
 
@@ -810,7 +811,7 @@ export const $activeSessionAwaitingInput = computed(
     $vaultSaveLoginRequest,
     $vaultCodeRequest,
     $deviceConsentSessions,
-    $openConnectionSessions,
+    $openCardSessions,
     $activeSessionId
   ],
   (clarify, approval, sudo, secret, vault, save, code, consents, connections, active) =>
@@ -869,7 +870,7 @@ export function sessionAwaitingInput(sessionId: string | null) {
       vaultSave.$all,
       vaultCode.$all,
       $deviceConsentSessions,
-      $openConnectionSessions
+      $openCardSessions
     ],
     (clarify, approvals, sudos, secrets, vaults, saves, codes, consents, connections) => {
       const key = keyFor(sessionId)
@@ -905,7 +906,8 @@ export function clearAllPrompts(sessionId?: string | null, mode: ClearPromptsMod
     vaultSave.reset()
     vaultCode.reset()
     dropDeviceConsents()
-    $openConnectionSessions.set(new Set())
+    $cards.set({})
+    $openCardSessions.set(new Set())
 
     return
   }
@@ -917,5 +919,6 @@ export function clearAllPrompts(sessionId?: string | null, mode: ClearPromptsMod
   vaultSave.clear(sessionId)
   vaultCode.clear(sessionId)
   dropDeviceConsents(sessionId)
-  setConnectionCardOpen(keyFor(sessionId), false)
+  forgetOpenCards(keyFor(sessionId))
+  setCardOpen(keyFor(sessionId), false)
 }
