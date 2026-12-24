@@ -160,6 +160,7 @@ export function createHermesCloudRuntime(deps: HermesCloudRuntimeDeps) {
 
   const portalGrants = createPortalGrants({
     accessToken: () => portalSession.getPortalAccessToken(),
+    openExternal: deps.openExternal,
     portalBaseUrl: deps.portalBaseUrl,
     request: (url, options) => deps.fetchJson(url, null, { ...options, timeoutMs: 15_000 })
   })

@@ -14,9 +14,11 @@ const REQUEST = {
 /** A Portal that serves the human routes to the person's login and to nobody else. */
 function portal({ token = 'person', answered = false }: { answered?: boolean; token?: null | string } = {}) {
   const calls: string[] = []
+  const opened: string[] = []
 
   const grants = createPortalGrants({
     accessToken: async () => token,
+    openExternal: async url => void opened.push(url),
     portalBaseUrl: () => 'https://portal.test',
     request: async (url, { bearer, body, method }) => {
       calls.push(`${method} ${url.replace('https://portal.test/api/v1/grants/requests', '')} ${JSON.stringify(body)}`)
@@ -35,7 +37,7 @@ function portal({ token = 'person', answered = false }: { answered?: boolean; to
     }
   })
 
-  return { calls, grants }
+  return { calls, grants, opened }
 }
 
 const approval = { accountId: 'acct_1', permissions: REQUEST.permissions, requestId: 'gr_1' }
@@ -69,6 +71,18 @@ describe('portal grants', () => {
 
   it('reports the answer that stands when someone else answered first', async () => {
     expect(await portal({ answered: true }).grants.approve(approval)).toBe('denied')
+  })
+
+  it('opens the page of a request on its own Portal, and nothing that is not a request id', async () => {
+    const { grants, opened } = portal({ token: null })
+
+    await grants.openPage('gr_1')
+
+    for (const id of ['https://evil.test/grants/gr_1', '//evil.test', '../login', '@evil.test', undefined]) {
+      await expect(grants.openPage(id)).rejects.toThrow('Not an access request id')
+    }
+
+    expect(opened).toEqual(['https://portal.test/grants/gr_1'])
   })
 
   it('sends the login only to a request id, never to a path', async () => {

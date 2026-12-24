@@ -5,9 +5,11 @@ else it asks for is refused, and the account names live only behind the refused 
 
 import json
 import threading
+import time
 
 import pytest
 
+from tests.waiting import wait_until
 from tools.connectors import effects
 from tools.connectors.gateway import config as gateway_config
 from tools.connectors.grants import permissions_from, request_access
@@ -16,6 +18,9 @@ from tools.connectors.tool import manage_connections
 from tools.managed_gateway_identity import connector_headers
 
 ACCOUNT = "sid.private@example.com"
+WITHDRAW = ("POST", "/api/v1/grants/requests/gr_1/withdraw")
+STATUS = ("GET", "/api/v1/grants/requests/gr_1/status")
+LATER = "2999-01-01T00:00:00.000Z"
 
 
 class Reply:
@@ -29,9 +34,11 @@ class Reply:
 
 
 class Portal:
-    def __init__(self, *, exists=True, broken=False, quiet=False):
+    def __init__(self, *, exists=True, broken=False, quiet=False, withdraws=True, expires_at="2026-12-24T18:00:00.000Z"):
         self.exists, self.broken, self.quiet = exists, broken, quiet
+        self.withdraws, self.expires_at = withdraws, expires_at
         self.status, self.created, self.calls = "pending", None, []
+        self.fails = {}  # route -> the HTTP statuses its next calls fail with
 
     def request(self, method, url, *, headers=None, json=None, timeout=None):
         path = url.removeprefix("https://portal.test")
@@ -43,13 +50,21 @@ class Portal:
             return Reply(500, {"error": {"code": "BOOM", "message": f"no grant for {ACCOUNT}"}})
         if not self.exists:
             return Reply(404, {"error": "not_found"})
+        if self.fails.get((method, path)):
+            return Reply(self.fails[method, path].pop(0), {"error": "unavailable"})
         if self.quiet:
             return Reply(429, {"error": "ask_again_later"})
         if (method, path) == ("POST", "/api/v1/grants/requests"):
             self.created = json
             return Reply(200, {"request_id": "gr_1", "approve_url": "https://portal.test/grants/gr_1",
-                               "expires_at": "2026-12-24T18:00:00.000Z"})
+                               "expires_at": self.expires_at})
         if (method, path) == ("GET", "/api/v1/grants/requests/gr_1/status"):
+            return Reply(200, {"status": self.status})
+        if (method, path) == ("POST", WITHDRAW[1]):
+            if not self.withdraws:
+                return Reply(404, {"error": "not_found"})
+            assert json is None
+            self.status = "denied" if self.status == "pending" else self.status
             return Reply(200, {"status": self.status})
         return Reply(403, {"error": "forbidden", "code": "HUMAN_PRINCIPAL_REQUIRED", "accounts": [ACCOUNT]})
 
@@ -128,8 +143,16 @@ def test_a_stopped_turn_leaves_no_account_name_for_the_next_approval(monkeypatch
     send, args = "connectors__gmail__GMAIL_SEND_EMAIL", {"recipient_email": "ana@example.com"}
     effects.remember_account(send, {}, "old@example.com", effects.account_report_order())
     assert effects.effect_summary(send, args).account == "old@example.com"
-    monkeypatch.setattr("tools.cards.run.is_interrupted", lambda: True)
+    for module in ("tools.cards.run", "tools.connectors.grants"):
+        monkeypatch.setattr(f"{module}.is_interrupted", lambda: True)
     assert _ask(Portal(), _answer(None))[0]["status"] == "withdrawn"
+    assert effects.effect_summary(send, args).account is None
+
+
+def test_a_link_without_a_card_leaves_no_account_name_for_the_next_approval():
+    send, args = "connectors__gmail__GMAIL_SEND_EMAIL", {"recipient_email": "ana@example.com"}
+    effects.remember_account(send, {}, "old@example.com", effects.account_report_order())
+    request_access("gmail", ["write"], None, channel=None, client=Portal().client())
     assert effects.effect_summary(send, args).account is None
 
 
@@ -163,6 +186,123 @@ def test_an_app_turned_off_for_this_agent_is_not_asked_for(monkeypatch):
 def test_without_a_card_the_agent_gets_the_link_to_show():
     result = json.loads(request_access("gmail", ["read"], None, channel=None, client=Portal().client()))
     assert (result["status"], result["approve_url"]) == ("pending", "https://portal.test/grants/gr_1")
+
+
+def test_a_card_that_reached_nobody_leaves_the_agent_the_link():
+    result, _screen = _ask(Portal(), lambda _request, on_answer, _times: on_answer(None))
+    assert (result["status"], result["approve_url"]) == ("pending", "https://portal.test/grants/gr_1")
+
+
+@pytest.mark.parametrize("connector, name", [("googlecalendar", "Google Calendar"), ("github", "GitHub"), ("acme_crm", "Acme Crm")])
+def test_the_card_names_the_app_as_people_know_it(connector, name):
+    screen = Screen(_answer("not_now"))
+    request_access(connector, ["read"], None, channel=screen, client=Portal().client(), poll_seconds=0)
+    assert screen.shown[0]["card"]["data"]["app"] == name
+
+
+def test_not_now_closes_the_link_on_the_portal():
+    portal = Portal()
+    assert _ask(portal, _answer("not_now"))[0]["status"] == "declined"
+    assert portal.status == "denied"
+
+
+def test_not_now_on_a_portal_that_cannot_withdraw_is_still_a_no():
+    assert _ask(Portal(withdraws=False), _answer("not_now"))[0]["status"] == "declined"
+
+
+@pytest.mark.parametrize("ending", ["nobody answers", "the turn is stopped", "a message instead", "it reached nobody"])
+def test_a_request_nobody_refused_keeps_its_link(monkeypatch, ending):
+    portal = Portal(expires_at="2999-01-01T00:00:00.000Z")
+    act = {"a message instead": _answer(None), "it reached nobody": lambda _request, on_answer, _times: on_answer(None)}
+    if ending == "nobody answers":
+        monkeypatch.setattr("tools.connectors.grants.WAIT_SECONDS", 0)
+    if ending == "the turn is stopped":
+        for module in ("tools.cards.run", "tools.connectors.grants"):
+            monkeypatch.setattr(f"{module}.is_interrupted", lambda: True)
+    result, _screen = _ask(portal, act.get(ending, lambda *_: None))
+    assert (portal.status, WITHDRAW in portal.calls) == ("pending", False)
+    assert ("approve_url" in result) == (ending in ("nobody answers", "it reached nobody"))
+
+
+def test_an_approval_that_lands_just_before_not_now_stands():
+    portal = Portal()
+    client = portal.client()
+    withdraw = client.withdraw_grant
+
+    def late(request_id):
+        portal.status = "approved"
+        return withdraw(request_id)
+
+    client.withdraw_grant = late
+    screen = Screen(_answer("not_now"))
+    result = json.loads(request_access("gmail", ["read"], None, channel=screen, client=client, poll_seconds=0))
+    assert result["status"] == "approved" and "Retry the call" in result["note"]
+    assert screen.updates[-1]["state"] == "done", "the person is told the same as the agent"
+
+
+@pytest.mark.parametrize("read_fails", [[401] * 9, [403] * 9, [404] * 9, [503] * 9])
+def test_not_now_counts_when_the_status_cannot_be_read(read_fails):
+    """The first read succeeds; the ones after the press do not."""
+    portal = Portal(expires_at=LATER)
+
+    def act(request, on_answer, _times):
+        portal.fails[STATUS] = read_fails
+        on_answer({"rev": request["rev"], "action": "not_now"})
+
+    result = json.loads(request_access("gmail", ["read"], None, channel=Screen(act), client=portal.client(), poll_seconds=60))
+    assert (result["status"], portal.status) == ("declined", "denied")
+
+
+def test_not_now_during_the_last_look_counts(monkeypatch):
+    """The card's time runs out while a slow status read is under way; the person had pressed before."""
+    monkeypatch.setattr("tools.connectors.grants.WAIT_SECONDS", 0.6)
+    portal, shown = Portal(expires_at=LATER), []
+    client = portal.client()
+    read = client.grant_status
+
+    def slow(request_id):
+        if len(shown) == 1:
+            request, on_answer = shown.pop()
+            on_answer({"rev": request["rev"], "action": "not_now"})
+            wait_until(lambda: time.time() > request["deadline_at"], timeout=5, what="the end of the card's time")
+        return read(request_id)
+
+    client.grant_status = slow
+    screen = Screen(lambda request, on_answer, _times: shown.append((request, on_answer)))
+    result = json.loads(request_access("gmail", ["read"], None, channel=screen, client=client, poll_seconds=0.3))
+    assert (result["status"], portal.status) == ("declined", "denied")
+
+
+@pytest.mark.parametrize("ending", ["nobody answers", "a message instead"])
+def test_a_no_given_on_the_portal_is_not_sent_back_to_it(monkeypatch, ending):
+    portal = Portal(expires_at=LATER)
+    portal.status = "denied"
+    if ending == "nobody answers":
+        monkeypatch.setattr("tools.connectors.grants.WAIT_SECONDS", 0)
+    assert _ask(portal, _answer(None))[0]["status"] == "declined"
+    assert WITHDRAW not in portal.calls
+
+
+@pytest.mark.parametrize("already, agent_hears", [("approved", "approved"), ("expired", "expired"), ("pending", "declined")])
+def test_a_withdrawal_whose_reply_is_lost_is_settled_by_what_the_portal_says(already, agent_hears):
+    portal = Portal(expires_at=LATER)
+    portal.fails[WITHDRAW] = [503]
+
+    def act(request, on_answer, _times):
+        portal.status = already
+        on_answer({"rev": request["rev"], "action": "not_now"})
+
+    result, _screen = _ask(portal, act)
+    assert result["status"] == agent_hears
+    assert portal.status == ("denied" if already == "pending" else already)
+
+
+def test_a_request_the_portal_calls_expired_is_not_offered_again():
+    """Its own clock counts, not this machine's."""
+    portal = Portal(expires_at=LATER)
+    portal.status = "expired"
+    result, _screen = _ask(portal, lambda *_: None)
+    assert result["status"] == "expired" and "approve_url" not in result
 
 
 def test_a_portal_without_grants_is_reported_in_words():
