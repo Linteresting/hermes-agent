@@ -10,6 +10,7 @@ import type { IpcMain } from 'electron'
 import { readStatusCode } from './api-transport'
 import type {
   PortalGrantAccount,
+  PortalGrantPage,
   PortalGrantPermissions,
   PortalGrantRead,
   PortalGrantRequest,
@@ -85,6 +86,10 @@ function requestIdOf(value: unknown): string {
   return value
 }
 
+function sameOrigin(address: string, page: URL): boolean {
+  return URL.canParse(address) && new URL(address).origin === page.origin
+}
+
 export function createPortalGrants(deps: PortalGrantsDeps) {
   const url = (requestId: string, action = '') => `${deps.portalBaseUrl()}/api/v1/grants/requests/${requestId}${action}`
 
@@ -140,9 +145,19 @@ export function createPortalGrants(deps: PortalGrantsDeps) {
     deny: async (requestId: unknown): Promise<PortalGrantStatus> => decide(requestIdOf(requestId), '/deny', {}),
 
     /** The request's page on the Portal this app signs in to. An address the agent sent could be a copy of it. */
-    // SAFETY: requestIdOf parses the renderer's value, as for the calls above.
-    openPage: async (requestId: unknown): Promise<void> =>
-      deps.openExternal(`${deps.portalBaseUrl()}/grants/${requestIdOf(requestId)}`)
+    // SAFETY: requestIdOf parses the renderer's value, as for the calls above. The agent's address is only compared:
+    // on a request this app could not read, another origin means the page would not exist here.
+    async openPage(requestId: unknown, agentAddress?: unknown): Promise<PortalGrantPage> {
+      const page = new URL(`${deps.portalBaseUrl()}/grants/${requestIdOf(requestId)}`)
+
+      if (agentAddress !== undefined && !sameOrigin(String(agentAddress), page)) {
+        return 'other-portal'
+      }
+
+      await deps.openExternal(page.href)
+
+      return 'opened'
+    }
   }
 }
 
@@ -153,5 +168,7 @@ export function registerPortalGrantsIpc(
   ipcMain.handle('hermes:portal-grants:read', (_event, requestId) => grants.read(requestId))
   ipcMain.handle('hermes:portal-grants:approve', (_event, approval) => grants.approve(approval))
   ipcMain.handle('hermes:portal-grants:deny', (_event, requestId) => grants.deny(requestId))
-  ipcMain.handle('hermes:portal-grants:open-page', (_event, requestId) => grants.openPage(requestId))
+  ipcMain.handle('hermes:portal-grants:open-page', (_event, requestId, agentAddress) =>
+    grants.openPage(requestId, agentAddress)
+  )
 }

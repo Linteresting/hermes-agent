@@ -92,7 +92,7 @@ class EventClients:
             self._sent = None  # the card moved to working, or ended: it took the answer
         self._channel.send(event, payload)
 
-    def ask(self, request: dict[str, Any], on_answer: Callable[[dict[str, Any] | None], None]) -> Callable[[str], None]:
+    def ask(self, request: dict[str, Any], on_answer: Callable[[dict[str, Any] | None], None]) -> Callable[[str], Any]:
         first = not self._request
         question = _Question(on_answer)
         with self._changed:
@@ -110,11 +110,11 @@ class EventClients:
         self._press_next()
         return lambda reason: self._withdraw(question, reason)
 
-    def _withdraw(self, question: _Question, reason: str) -> None:
+    def _withdraw(self, question: _Question, reason: str) -> Any:
         with self._changed:
             if self._question is question:
                 self._question = None
-        question.withdraw(reason)
+        return question.withdraw(reason)
 
     # -- the calls' side ---------------------------------------------------------------------
 
@@ -227,7 +227,7 @@ class _Question:
 
     def __init__(self, on_answer: Callable[[dict[str, Any] | None], None]):
         self.on_answer = on_answer
-        self.withdraw: Callable[[str], None] = lambda _reason: None
+        self.withdraw: Callable[[str], Any] = lambda _reason: None
         self._free = threading.Lock()
 
     def claim(self) -> bool:

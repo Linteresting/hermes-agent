@@ -273,6 +273,31 @@ def test_not_now_during_the_last_look_counts(monkeypatch):
     assert (result["status"], portal.status) == ("declined", "denied")
 
 
+@pytest.mark.parametrize("wait, when", [(0.6, "at the deadline"), (600, "in the middle")])
+@pytest.mark.parametrize("status", [401, 404])
+def test_not_now_during_a_read_that_fails_counts(monkeypatch, status, wait, when):
+    """The read says the request cannot be followed any more; the person had pressed before it did."""
+    monkeypatch.setattr("tools.connectors.grants.WAIT_SECONDS", wait)
+    portal, shown = Portal(expires_at=LATER), []
+    client, reads = portal.client(), []
+    read = client.grant_status
+
+    def failing(request_id):
+        if shown:
+            request, on_answer = shown.pop()
+            if when == "at the deadline":
+                wait_until(lambda: time.time() > request["deadline_at"], timeout=5, what="the end of the card's time")
+            on_answer({"rev": request["rev"], "action": "not_now"})
+            portal.fails[STATUS] = [status] * 9
+        reads.append(request_id)
+        return read(request_id)
+
+    client.grant_status = failing
+    screen = Screen(lambda request, on_answer, _times: shown.append((request, on_answer)))
+    result = json.loads(request_access("gmail", ["read"], None, channel=screen, client=client, poll_seconds=0.3))
+    assert (result["status"], portal.status) == ("declined", "denied")
+
+
 @pytest.mark.parametrize("ending", ["nobody answers", "a message instead"])
 def test_a_no_given_on_the_portal_is_not_sent_back_to_it(monkeypatch, ending):
     portal = Portal(expires_at=LATER)
