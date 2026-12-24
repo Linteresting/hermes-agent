@@ -29,6 +29,10 @@ def dismiss_cards(session_key: str) -> None:
 class MessagingCards:
     """``tools.cards.run.CardChannel`` for the chat a turn answers in."""
 
+    def draws(self, card_type):
+        """Its words and its link. The Connect card has no page to answer it on; its tool tells the agent the links."""
+        return card_type != "connect"
+
     def __init__(self, turn):
         self._turn = turn
         self._session_key = str(turn._ctx.session_key or "")
@@ -42,7 +46,7 @@ class MessagingCards:
             self._send(card_text(CardView.model_validate(request["view"])), lambda: on_answer(None))
         return lambda reason: _open.pop(self._session_key, None)
 
-    def publish(self, update):
+    def send(self, event, payload):
         """The agent's own reply says how it ended."""
 
     def _send(self, text: str | None, undelivered: Callable[[], None]) -> None:

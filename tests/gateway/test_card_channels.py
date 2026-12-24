@@ -28,6 +28,9 @@ NOTE = CardDefinition("note", Note, lambda data: CardView(
     link=CardLink(label="Review", url=data.url) if data.url else None))
 
 
+LINK = Note(url="https://portal.test/grants/gr_1")
+
+
 def _run(channel, data=Note(), **options):
     return run_card(Card(NOTE, data, timeout_seconds=5), channel, tick_seconds=0,
                     on_answer=lambda card, _answer: card.change(state=CardState.done), **options)
@@ -74,7 +77,7 @@ def session():
 
 
 def test_an_attached_app_answers_the_card_and_every_window_sees_it_settle(session):
-    assert viewer_channel(session.turn) is None, "an app that never said it draws cards must not be sent one"
+    assert not viewer_channel(session.turn).draws("note"), "an app that never said it draws cards must not be sent one"
     apply_client_capabilities(session.client, {"cards": True})
 
     assert _run(viewer_channel(session.turn)).state == "done"
@@ -85,10 +88,38 @@ def test_an_attached_app_answers_the_card_and_every_window_sees_it_settle(sessio
     assert session_server_requests.open_requests(session.stream, "s1") == []
 
 
-def test_a_window_that_cannot_draw_cards_keeps_the_link_for_everyone(session):
+@pytest.mark.parametrize("code", [-32601, -32602, -32603, 4404])
+@pytest.mark.parametrize("joins", ["before", "after"])
+def test_a_viewer_without_cards_gets_the_link_and_never_closes_the_card_of_the_one_that_draws_it(session, code, joins):
+    """A phone or Tern on the same chat as Desktop."""
     apply_client_capabilities(session.client, {"cards": True})
+    other = Client()
+    other.write = other.frames.append
+    if joins == "before":
+        session.viewers.append(other)
+    session.stream.fanout.write = session.client.frames.append
+
+    def answer(card):
+        (question,) = session.client.frames
+        if joins == "after" and other not in session.viewers:
+            session.viewers.append(other)
+        refusal = {"id": question["id"], "error": {"code": code, "message": "no"}}
+        if session_server_requests.resolve(refusal, transport=other):
+            session.client.presses(question, "allow")
+
+    assert _run(viewer_channel(session.turn), LINK, observe=answer).state == "done"
+    told = [frame["params"]["payload"]["message"] for frame in other.frames]
+    assert [LINK.url in text for text in told] == ([True] if joins == "before" else [])
+
+
+def test_a_connect_card_waits_for_any_viewer_but_a_phone(session):
+    """Tern follows it by events. A phone shows nothing, so alone on a chat it gets the links at once."""
+    channel = viewer_channel(session.turn)
+    assert channel.draws("connect")
+    session.client.client_identity = {"name": "hermes-ios", "kind": "mobile"}
+    assert not channel.draws("connect")
     session.viewers.append(Client())
-    assert viewer_channel(session.turn) is None
+    assert channel.draws("connect") and not channel.draws("note")
 
 
 def test_a_turn_that_is_over_opens_no_card_in_the_next_one(session):
@@ -99,17 +130,85 @@ def test_a_turn_that_is_over_opens_no_card_in_the_next_one(session):
     assert session.client.frames == []
 
 
-def test_the_older_sidecar_shows_a_card_or_leaves_the_link(monkeypatch):
+@pytest.fixture
+def sidecar(monkeypatch):
+    """Two apps on one sidecar session, both drawing cards."""
     from tui_gateway import server
-    from tui_gateway.session_cards import session_card_channel
-    client = Client()
+    from tui_gateway.session_cards import SessionCards
     server_requests.reset_for_tests()
-    monkeypatch.setitem(server._sessions, "s1", {"transport": client})
-    monkeypatch.setattr(server, "_transport_is_live_peer", lambda _peer: True)
-    assert session_card_channel("s1") is None
-    apply_client_capabilities(client, {"cards": True})
-    assert session_card_channel("s1") is not None
+    clients, sent = [Client(), Client()], []
+    monkeypatch.setitem(server._sessions, "s1", {})
+    monkeypatch.setattr(server, "_session_live_transports", lambda _session: clients)
+    monkeypatch.setattr(server_requests, "_clients", lambda _sid: clients)
+    monkeypatch.setattr(server_requests, "_write", sent.append)
+    monkeypatch.setattr(server_requests, "_emit", lambda kind, _sid, payload: sent.append({"event": kind, **payload}))
+    monkeypatch.setattr(server, "_emit", lambda kind, _sid, payload: sent.append({"event": kind, **payload}))
+    for client in clients:
+        apply_client_capabilities(client, {"cards": True, "server_requests": True})
+    yield SimpleNamespace(channel=SessionCards("s1"), clients=clients, sent=sent)
     server_requests.reset_for_tests()
+
+
+def test_an_app_that_cannot_draw_a_card_leaves_it_to_the_other_and_the_answer_closes_it_everywhere(sidecar):
+    unable, able = sidecar.clients
+
+    def answer(card):
+        (question,) = [frame for frame in sidecar.sent if frame.get("method") == "card"]
+        if not server_requests._open:
+            return
+        server_requests.resolve_response({"id": question["id"], "error": {"code": -32601}}, unable)
+        result = {"rev": question["params"]["rev"], "action": "allow"}
+        assert server_requests.resolve_response({"id": question["id"], "result": result}, able)
+
+    assert _run(sidecar.channel, observe=answer).state == "done"
+    events = [frame["event"] for frame in sidecar.sent if "event" in frame]
+    assert events == ["request.cancel", "card.update", "card.update"]
+
+
+@pytest.mark.parametrize("code", [-32601, 4404, -32603])
+def test_a_sidecar_client_without_cards_gets_the_link_and_never_closes_the_card(sidecar, code):
+    other, able = sidecar.clients
+    apply_client_capabilities(other, {"cards": False, "server_requests": True})
+    other.write = other.frames.append
+    assert sidecar.channel.draws("note")
+
+    def answer(card):
+        for question in list(server_requests._open):
+            server_requests.resolve_response({"id": question, "error": {"code": code}}, other)
+            server_requests.resolve_response({"id": question, "result": {"rev": card.rev, "action": "allow"}}, able)
+
+    assert _run(sidecar.channel, LINK, observe=answer).state == "done"
+    assert [LINK.url in frame["params"]["payload"]["message"] for frame in other.frames] == [True]
+    apply_client_capabilities(able, {"cards": False, "server_requests": True})
+    assert not sidecar.channel.draws("note"), "nobody draws it: the tool gives the agent the link"
+
+
+@pytest.mark.parametrize("codes", [(-32601, -32601), (4404, 4404), (4404, -32601)])
+def test_a_card_no_app_can_draw_is_not_waited_for(sidecar, codes):
+    def decline(_card):
+        for request in list(server_requests._open):
+            for client, code in zip(sidecar.clients, codes, strict=True):
+                server_requests.resolve_response({"id": request, "error": {"code": code}}, client)
+
+    assert _run(sidecar.channel, observe=decline).state == "withdrawn"
+    assert len([frame for frame in sidecar.sent if frame.get("method") == "card"]) == 1
+
+
+def test_a_terminal_that_cannot_draw_a_card_leaves_it_to_a_desktop_that_joined_after_it_opened(session):
+    apply_client_capabilities(session.client, {"cards": True})
+    session.stream.fanout.write = session.client.frames.append
+    desktop = Client()
+
+    def answer(_card):
+        (question,) = session.client.frames
+        if desktop not in session.viewers:
+            apply_client_capabilities(desktop, {"cards": True})
+            session.viewers.append(desktop)
+            session_server_requests.resolve({"id": question["id"], "error": {"code": -32601}}, transport=session.client)
+            desktop.presses(question, "allow")
+
+    assert _run(viewer_channel(session.turn), observe=answer).state == "done"
+    server_requests.forget(desktop)
 
 
 def test_a_window_that_reconnects_is_handed_the_open_card_again(session):
@@ -144,9 +243,6 @@ def chat():
         _schedule=lambda coroutine, _problem: asyncio.run_coroutine_threadsafe(coroutine, loop))
     yield SimpleNamespace(channel=messaging_card_channel(turn), messages=messages, delivered=delivered)
     loop.call_soon_threadsafe(loop.stop)
-
-
-LINK = Note(url="https://portal.test/grants/gr_1")
 
 
 def test_a_messaging_chat_gets_the_link_once_and_the_tool_resumes(chat):
@@ -184,3 +280,28 @@ def test_a_message_that_only_queues_still_frees_the_agent(chat, handler, interna
 def test_a_card_nobody_can_see_is_not_waited_for(chat, data, delivered):
     chat.delivered[0] = delivered
     assert _run(chat.channel, data).state == "withdrawn"
+
+
+@pytest.mark.parametrize("code", [-32601, 4404])
+def test_a_phone_leaves_the_card_of_a_turn_in_the_compute_host_to_desktop(sidecar, monkeypatch, code):
+    from tui_gateway import server
+
+    phone, desktop = sidecar.clients
+    apply_client_capabilities(phone, {"cards": False, "server_requests": True})
+    session = {"history_lock": threading.Lock(), "_compute_host_open_request": {"id": "srq-1", "method": "card"}}
+    monkeypatch.setitem(server._sessions, "s1", session)
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda _session: True)
+    child = []
+    monkeypatch.setattr(server, "_get_compute_host_supervisor", lambda: SimpleNamespace(
+        respond=lambda _sid, params: child.append(params["frame"])))
+
+    server.dispatch({"id": "srq-1", "error": {"code": code}}, phone)
+    assert child == []
+    answer = {"id": "srq-1", "result": {"rev": 1, "action": "allow"}}
+    server.dispatch(answer, desktop)
+    assert child == [answer]
+
+    session["_compute_host_open_request"] = {"id": "srq-2", "method": "card"}
+    refusal = {"id": "srq-2", "error": {"code": code}}
+    server.dispatch(refusal, desktop)
+    assert child == [answer, refusal], "nobody is left to answer"
