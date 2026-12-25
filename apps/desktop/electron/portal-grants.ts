@@ -8,6 +8,7 @@
 import type { IpcMain } from 'electron'
 
 import { readStatusCode } from './api-transport'
+import type { NativeAccessTokenOptions } from './native-access-token'
 import type {
   PortalGrantAccount,
   PortalGrantPage,
@@ -21,7 +22,7 @@ const STATUSES: readonly PortalGrantStatus[] = ['approved', 'denied', 'expired',
 
 export interface PortalGrantsDeps {
   portalBaseUrl: () => string
-  accessToken: () => Promise<null | string>
+  accessToken: (options?: NativeAccessTokenOptions) => Promise<null | string>
   /** A JSON request authorized by `bearer`; a status of 400 or more rejects with that status. */
   request: (url: string, options: { bearer: string; body?: unknown; method: 'GET' | 'POST' }) => Promise<unknown>
   openExternal: (url: string) => Promise<void>

@@ -32,7 +32,8 @@ import {
 import { cloudMachineLink } from './cloud-machines-types'
 import type { NativeTokenSet } from './native-oauth'
 import { isUserWake } from './oauth-rest-request'
-import { createPortalGrants, registerPortalGrantsIpc } from './portal-grants'
+import { createPortalAgentAccess, type PortalAgentAccessDeps, registerPortalAgentAccessIpc } from './portal-agent-access'
+import { createPortalGrants, type PortalGrantsDeps, registerPortalGrantsIpc } from './portal-grants'
 import { createPortalSession } from './portal-session'
 
 export interface HermesCloudRuntimeDeps {
@@ -158,16 +159,18 @@ export function createHermesCloudRuntime(deps: HermesCloudRuntimeDeps) {
     hasLivePortalSession: () => portalSession.hasLivePortalSession()
   })
 
-  const portalGrants = createPortalGrants({
-    accessToken: () => portalSession.getPortalAccessToken(),
+  const grants: PortalGrantsDeps & PortalAgentAccessDeps = {
+    accessToken: options => portalSession.getPortalAccessToken(options),
+    agentIdFor: url => agentRegistry.agentIdFor(url),
     openExternal: deps.openExternal,
     portalBaseUrl: deps.portalBaseUrl,
     request: (url, options) => deps.fetchJson(url, null, { ...options, timeoutMs: 15_000 })
-  })
+  }
 
   return {
     portalSession,
-    portalGrants,
+    portalGrants: createPortalGrants(grants),
+    portalAgentAccess: createPortalAgentAccess(grants),
     agentRegistry,
     agentAuth,
     discover,
@@ -223,6 +226,7 @@ export function registerHermesCloudIpc(
   const session = cloud.portalSession
 
   registerPortalGrantsIpc(ipcMain, cloud.portalGrants)
+  registerPortalAgentAccessIpc(ipcMain, cloud.portalAgentAccess)
   ipcMain.handle('hermes:cloud:status', async () => ({
     portalBaseUrl: deps.portalBaseUrl(),
     signedIn: session.hasLivePortalSession()
