@@ -1324,6 +1324,7 @@ export interface ConnectorsListResult {
   available: boolean
   connectors: ConnectorRow[]
   agent?: ConnectorsAgent | null
+  profile_agents?: Record<string, string | null>
 }
 export interface ConnectorRow {
   connector: string
